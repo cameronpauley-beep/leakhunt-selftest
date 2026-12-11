@@ -260,6 +260,36 @@ def do_repos(maxr, maxf):
     print('# %d files, %d funded' % (done, hits), file=sys.stderr)
 
 
+def do_sgfiles(pattern, filters):
+    """Same search, prints repo/commit/path only (fast: no fetch, no balances)."""
+    qs = 'patternType:regexp /%s/ %s count:300' % (pattern, ' '.join(filters))
+    u = 'https://sourcegraph.com/.api/search/stream?' + urllib.parse.urlencode(
+        {'q': qs, 'v': 'V3', 'display': '300'})
+    r = None
+    for a in range(5):
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(
+                u, headers={'User-Agent': 'Mozilla/5.0', 'Accept': 'text/event-stream'}), timeout=90)
+            break
+        except urllib.error.HTTPError as e:
+            w = 45 + 15 * a if e.code in (403, 429) else 10 * (a + 1)
+            print('# %s wait %ss' % (e, w), file=sys.stderr); time.sleep(w)
+    if r is None:
+        return
+    ev, seen = None, set()
+    for raw in r:
+        line = raw.decode('utf8', 'replace').rstrip('\n')
+        if line.startswith('event: '):
+            ev = line[7:]; continue
+        if ev != 'matches' or not line.startswith('data: '):
+            continue
+        for m in json.loads(line[6:]):
+            k = (m.get('repository'), m.get('commit'), m.get('path'))
+            if k not in seen:
+                seen.add(k); print('\t'.join(k), flush=True)
+    print('# %d files' % len(seen), file=sys.stderr)
+
+
 def do_sg(pattern, filters):
     qs = 'patternType:regexp /%s/ %s count:300' % (pattern, ' '.join(filters))
     u = 'https://sourcegraph.com/.api/search/stream?' + urllib.parse.urlencode(
@@ -362,6 +392,8 @@ if __name__ == '__main__':
         do_repos(int(a[1]) if len(a) > 1 else 100, int(a[2]) if len(a) > 2 else 400)
     elif mode == 'sg':
         do_sg(a[1], a[2:])
+    elif mode == 'sgfiles':
+        do_sgfiles(a[1], a[2:])
     elif mode == 'key':
         do_key(a[1])
     elif mode == 'keyfile':
