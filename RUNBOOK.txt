@@ -1,0 +1,12 @@
+STEP 1 - network probe, both must be 200
+curl -s -o NUL -w "sg=%{http_code}`n" "https://sourcegraph.com/.api/search/stream?q=xprv&v=V3&display=1"
+curl -s -o NUL -w "gh=%{http_code}`n" https://api.github.com/rate_limit
+
+STEP 2 - stage 0, exactly 17 lines, no prose:
+device | open/closed/dumped | repo
+
+STEP 3 - first three OPEN devices only, one command each:
+python tools\hunt.py sgfiles 'SysTick->VAL|SysTick->CNT|CYCCNT|DWT->CYCCNT' "repo:^github.com/OWNER/REPO$"
+python tools\hunt.py sgfiles 'HAL_GetUID|UID_BASE|UNIQUE_ID|DEVICEID|FICR|esp_random' "repo:^github.com/OWNER/REPO$"
+
+STEP 4 - stop, paste the file lists.
