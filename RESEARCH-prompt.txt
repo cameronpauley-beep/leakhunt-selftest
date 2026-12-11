@@ -1,90 +1,109 @@
-TASK: find a *new* hardware family with the same weak-entropy shape as the Coldcard case,
-with enough evidence to justify a $20 falsifier. Research only — no sweep, no spending.
+TASK: find a *new* hardware wallet/signer whose seed is predictable from public state, with
+enough evidence to justify a $20 falsifier. Research only — no sweep, no spending.
 
-You have shell and web. Run the queries. Do not answer from memory and do not say you
-"cannot access" a host until a command has failed.
+You have shell and web. Run the commands. Do not say you "cannot carry out the search"
+until a command has actually failed.
 
-## The calibration case (what the shape is, so you can recognise it elsewhere)
+## Calibration case (the shape, so you can recognise it)
 
-`pad = *(uint32_t*)MP_HAL_UNIQUE_ID_ADDRESS ^ SysTick->VAL`, then that pad seeds a
-32-bit DRBG (Yasmarang) whose stream is sha256d'd into a BIP-39 seed. Two generators are
-used and XORed. What makes it enumerable:
+Coldcard Mk4: `pad = *(uint32_t*)MP_HAL_UNIQUE_ID_ADDRESS ^ SysTick->VAL`, that pad seeds a
+32-bit DRBG (Yasmarang) whose stream is sha256d'd into the BIP-39 seed. Enumerable because:
 
-- the pad is a **32-bit unique ID XOR a 24-bit bounded tick**, so the whole domain is
-  `2^19.63 pads × 2^13.87 ticks` ≈ 2^33.5, not 2^32 × 2^32;
-- the tick is bounded because SysTick reloads every 14 999 counts (`clocks.c:72`, HCLK/8) —
-  the counter never exceeds the LOAD value;
-- the UID is fixed per device and leaks through vendor tooling/configs, which is what makes
-  targeting possible at all;
+- the pad is a **32-bit unique ID XOR a 24-bit bounded tick** → domain `2^19.63 × 2^13.87`
+  ≈ 2^33.5, not 2^32 × 2^32;
+- the tick is bounded: SysTick reloads every 14 999 counts (`clocks.c:72`, HCLK/8), so the
+  counter never exceeds LOAD;
 - the DRBG state is 32 bits, so there is no second 2^31 term;
+- the UID is fixed per device and leaks through vendor tooling;
 - the output is a wallet seed, not an AES key.
 
 Measured cost on that space: $0.20 per 1e9 candidates.
 
-## Disqualifiers — drop the device, don't argue
+## Disqualifiers — drop the device, do not argue
 
-- tick is free-running or 2^31 (e.g. `esp_timer_get_time`, `micros()`, `HAL_GetTick()`
-  without a small reload) → domain explodes;
-- a per-unit secret is mixed in after the weak source (secure element, factory key);
-- the "entropy" is a true RNG and the weak source is only used as a *seed* with ≥128 bits;
-- the pad feeds only a MAC/session key, never mnemonic or wallet-key generation;
-- a public enumerator already exists for exactly this expression.
+- tick free-running or 2^31 (`esp_timer_get_time`, `micros()`, `HAL_GetTick()` without a
+  small reload) → domain explodes;
+- a per-unit secret mixed in *after* the weak source (secure element, factory key, eFuse
+  secret) → not predictable from public state;
+- the weak source only keys an RNG that is itself creditably seeded (≥128 bits);
+- the pad feeds only MAC/session keys, never mnemonic or wallet-key generation;
+- a public enumerator for exactly this expression already exists.
 
-## Stages — in this order, stop at the first failed stage for that device
+## Stage 0 — device list, it is finite
 
-**1. Discovery.** Find code where a unique-ID register and a ticket counter meet.
+Do this first. Candidates: Trezor Safe 3/5, BitBox02, Coldcard Mk4/Q, Ledger Nano S+/X/
+Stax, Blockstream Jade, Foundation Passport, Keystone Pro/Essential, SeedSigner, Krux,
+Satochip, Prokey, Ellipal, NGRAVE, Tangem, OneKey, D'CENT, CoolWallet, Bitfi.
+
+For each: is the firmware open, and where is the repo? Closed firmware is a candidate only
+if a dump/teardown exists — search `<model> firmware dump`, `binwalk`, `Ghidra`,
+`entropy`. Mark open / closed / dumped. Drop anything you cannot get source or a dump for.
+
+## Stage 1 — entropy call path, per device
+
+**Global grep is weak here**: across all of Sourcegraph only 2 repos contain both a UID read
+and `SysTick->VAL`, and both matches are vendored SDKs. So go device by device, and inside
+the device's own tree skip `vendor/`, `pico-sdk/`, `mbed-os/`, `CMSIS/`, `lib/`.
+
+Per device:
 
 ```
-sg -r 'SysTick->VAL' 'file:\.(c|h)$'
-sg -r 'HAL_GetUID|UID_BASE|UNIQUE_ID|DEVICE_UID' 'file:\.(c|h)$'
-sg -r '(UID|uid)[^\n]{0,40}(SysTick|CNT|CYCCNT|GetTick)'
-sg -r 'esp_random|bootloader_random_enable|esp_efuse_mac_get_default'
-gh "SysTick->VAL GetUID in:file"
-gh "UNIQUE_ID seed mnemonic in:file"
+sgfiles -r 'SysTick->VAL|SysTick->CNT|CYCCNT|DWT->CYCCNT' "repo:^github.com/<owner>/<repo>$"
+sgfiles -r 'HAL_GetUID|UID_BASE|UNIQUE_ID|DEVICE_UID|DEVICEID|FICR|esp_efuse_mac|esp_random' "repo:^github.com/<owner>/<repo>$"
 ```
 
-Cast wider than STM32: RP2040, nRF52 (`NRF_FICR->DEVICEID`), ESP32, AVR (`GUID`),
-GD32/APM32 clones. `DEVICEID` and `FICR` matter as much as `UID`.
+Intersect the two file lists; read only the intersection. Then the consumer:
 
-**2. Confirmation.** A device moves on only if you can quote, with a URL and line number,
-the whole chain in one call path: the unique-ID read, the tick read, the XOR/combine, and
-the *consumer* (`mnemonic`, `bip39`, `generate_seed`, `sha256`, `PBKDF2`). Datasheets and
-marketing pages are not evidence. Read the actual C.
+```
+sgfiles -r 'generate_seed|mnemonic|bip39|PBKDF2|seed_from' "repo:^github.com/<owner>/<repo>$"
+```
 
-**3. Domain maths.** Write the expression out and bound both terms: register width, reload
-value / counter mask, whether the boot ordering makes one of them constant. Compute
-`|S| = pads × ticks × skips`. Convert to dollars at $0.20/1e9. A row above $200 for the
-full space is dead.
+Other silicon: RP2040 `pico_unique_id`, nRF52 `NRF_FICR->DEVICEID`, ESP32 `esp_random` +
+`esp_efuse_mac_get_default`, AVR `GUID`, GD32/APM32 clones. `DEVICEID`/`FICR` matter as
+much as `UID`.
 
-**4. Unswept check.** For each survivor, search for an existing enumeration or write-up
-(exact device name + `entropy`, `weak`, `sweep`, `recover`, `uid`, `seed`), and check
-whether a vendor or third party already ships a recovery tool. Record the *empty* searches
-too — the absence is the evidence, so give the exact query strings and the date.
+## Stage 2 — confirmation
 
-**5. Density.** Pick a population you can sample cheaply: is the UID printed on the case,
-stored in a config, exposed over USB/serial, or leaked in a repo? If you cannot name a
-population and a way to sample it, the row stops here — say so.
+A device advances only if you can quote, with URL and line number, the whole chain in one
+call path: unique-ID read → tick read → combine → consumer. Datasheets and marketing are
+not evidence; read the C.
+
+## Stage 3 — domain maths
+
+Write the expression out. Bound both terms: register width, reload value, counter mask,
+boot ordering. `|S| = pads × ticks × skips`. At $0.20/1e9, a full space above $200 is dead.
+
+## Stage 4 — unswept check
+
+Search `<device> entropy weak`, `<device> seed recover`, `<device> uid seed`, and whether a
+vendor or third party ships a recovery tool. Record the *empty* searches with exact query
+strings and today's date — the absence is the evidence.
+
+## Stage 5 — density
+
+Name a population you can sample cheaply: UID on the case, in a config, over USB/serial, in
+a repo. If you cannot name one and a sampling route, the row stops here.
 
 ## Output
 
-At most 6 rows. Exactly these columns, one line each:
+At most 6 rows, exactly these columns:
 
-`device | vendor | quote (file:line) | expression | pads | ticks | |S| | $ | consumer | unswept evidence | density source | verdict`
+`device | vendor | open/closed | quote (url:line) | expression | pads | ticks | |S| | $ | consumer | unswept evidence | density source | verdict`
 
-Verdict is `GO`, `WEAK`, or `DEAD`, one per row. Then, for each `GO` only:
+Verdict `GO` / `WEAK` / `DEAD`, one per row. Then for each `GO` only:
 
 ```
-FALSIFIER: <command that samples 1e5 candidates and counts funded> pass ≥1 funded / 1e5,
-dead = 0 funded. Cost: <$>. Time: <>.
+FALSIFIER: <command sampling 1e5 candidates, counts funded> pass ≥1 funded/1e5, dead = 0.
+            Cost <$>. Time <>.
 KILL: <the single observation that would prove the row is farmed>
 ```
 
 ## Budget and honesty
 
-- ~30 shell/web calls per device family, at most 3 families in play at once.
-- If you only find marketing copy or a datasheet, mark `WEAK` and move on.
+- ~30 shell/web calls per device, at most 3 devices in play at once.
+- Marketing copy or a datasheet alone → `WEAK`, move on.
 - Never invent a line number or an expression you did not read.
 - If everything dies, end with exactly `NO NEW DEVICE` and list the six strongest
-  near-misses with the single fact that killed each.
+  near-misses with the one fact that killed each.
 
-End on one of: `GO <device>` — or — `NO NEW DEVICE`.
+End on `GO <device>` — or — `NO NEW DEVICE`.
