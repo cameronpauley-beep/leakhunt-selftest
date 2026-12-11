@@ -1,0 +1,90 @@
+TASK: find a *new* hardware family with the same weak-entropy shape as the Coldcard case,
+with enough evidence to justify a $20 falsifier. Research only — no sweep, no spending.
+
+You have shell and web. Run the queries. Do not answer from memory and do not say you
+"cannot access" a host until a command has failed.
+
+## The calibration case (what the shape is, so you can recognise it elsewhere)
+
+`pad = *(uint32_t*)MP_HAL_UNIQUE_ID_ADDRESS ^ SysTick->VAL`, then that pad seeds a
+32-bit DRBG (Yasmarang) whose stream is sha256d'd into a BIP-39 seed. Two generators are
+used and XORed. What makes it enumerable:
+
+- the pad is a **32-bit unique ID XOR a 24-bit bounded tick**, so the whole domain is
+  `2^19.63 pads × 2^13.87 ticks` ≈ 2^33.5, not 2^32 × 2^32;
+- the tick is bounded because SysTick reloads every 14 999 counts (`clocks.c:72`, HCLK/8) —
+  the counter never exceeds the LOAD value;
+- the UID is fixed per device and leaks through vendor tooling/configs, which is what makes
+  targeting possible at all;
+- the DRBG state is 32 bits, so there is no second 2^31 term;
+- the output is a wallet seed, not an AES key.
+
+Measured cost on that space: $0.20 per 1e9 candidates.
+
+## Disqualifiers — drop the device, don't argue
+
+- tick is free-running or 2^31 (e.g. `esp_timer_get_time`, `micros()`, `HAL_GetTick()`
+  without a small reload) → domain explodes;
+- a per-unit secret is mixed in after the weak source (secure element, factory key);
+- the "entropy" is a true RNG and the weak source is only used as a *seed* with ≥128 bits;
+- the pad feeds only a MAC/session key, never mnemonic or wallet-key generation;
+- a public enumerator already exists for exactly this expression.
+
+## Stages — in this order, stop at the first failed stage for that device
+
+**1. Discovery.** Find code where a unique-ID register and a ticket counter meet.
+
+```
+sg -r 'SysTick->VAL' 'file:\.(c|h)$'
+sg -r 'HAL_GetUID|UID_BASE|UNIQUE_ID|DEVICE_UID' 'file:\.(c|h)$'
+sg -r '(UID|uid)[^\n]{0,40}(SysTick|CNT|CYCCNT|GetTick)'
+sg -r 'esp_random|bootloader_random_enable|esp_efuse_mac_get_default'
+gh "SysTick->VAL GetUID in:file"
+gh "UNIQUE_ID seed mnemonic in:file"
+```
+
+Cast wider than STM32: RP2040, nRF52 (`NRF_FICR->DEVICEID`), ESP32, AVR (`GUID`),
+GD32/APM32 clones. `DEVICEID` and `FICR` matter as much as `UID`.
+
+**2. Confirmation.** A device moves on only if you can quote, with a URL and line number,
+the whole chain in one call path: the unique-ID read, the tick read, the XOR/combine, and
+the *consumer* (`mnemonic`, `bip39`, `generate_seed`, `sha256`, `PBKDF2`). Datasheets and
+marketing pages are not evidence. Read the actual C.
+
+**3. Domain maths.** Write the expression out and bound both terms: register width, reload
+value / counter mask, whether the boot ordering makes one of them constant. Compute
+`|S| = pads × ticks × skips`. Convert to dollars at $0.20/1e9. A row above $200 for the
+full space is dead.
+
+**4. Unswept check.** For each survivor, search for an existing enumeration or write-up
+(exact device name + `entropy`, `weak`, `sweep`, `recover`, `uid`, `seed`), and check
+whether a vendor or third party already ships a recovery tool. Record the *empty* searches
+too — the absence is the evidence, so give the exact query strings and the date.
+
+**5. Density.** Pick a population you can sample cheaply: is the UID printed on the case,
+stored in a config, exposed over USB/serial, or leaked in a repo? If you cannot name a
+population and a way to sample it, the row stops here — say so.
+
+## Output
+
+At most 6 rows. Exactly these columns, one line each:
+
+`device | vendor | quote (file:line) | expression | pads | ticks | |S| | $ | consumer | unswept evidence | density source | verdict`
+
+Verdict is `GO`, `WEAK`, or `DEAD`, one per row. Then, for each `GO` only:
+
+```
+FALSIFIER: <command that samples 1e5 candidates and counts funded> pass ≥1 funded / 1e5,
+dead = 0 funded. Cost: <$>. Time: <>.
+KILL: <the single observation that would prove the row is farmed>
+```
+
+## Budget and honesty
+
+- ~30 shell/web calls per device family, at most 3 families in play at once.
+- If you only find marketing copy or a datasheet, mark `WEAK` and move on.
+- Never invent a line number or an expression you did not read.
+- If everything dies, end with exactly `NO NEW DEVICE` and list the six strongest
+  near-misses with the single fact that killed each.
+
+End on one of: `GO <device>` — or — `NO NEW DEVICE`.
