@@ -17,6 +17,7 @@ TOK = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
 H = 2 ** 31
 B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 SHOW_ZERO = '-a' in sys.argv
+PRINT_KEY = '-k' in sys.argv
 GH = {'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'}
 if TOK:
     GH['Authorization'] = 'Bearer ' + TOK
@@ -93,7 +94,7 @@ def scan(label, text, pause=0.3):
                 continue
         if b is None:
             rows.append((k[:12], 'trunc' if re.search(re.escape(k) + r'\.\.\.', text) else '?',
-                         '-', -2)); continue
+                         '-', -2, k)); continue
         ed = isinstance(b, Bip32Ed25519Slip)
         for p in (84, 49, 44):
             if ed and p in (84, 49):
@@ -101,21 +102,21 @@ def scan(label, text, pause=0.3):
             pk = b.ChildKey(p + H).ChildKey(H).ChildKey(H).ChildKey(0).ChildKey(0).PublicKey()
             if not ed:
                 pk = pk.KeyObject()
-                rows += [(k[:12], str(p), P2WPKHAddrEncoder.EncodeKey(pk, hrp='bc'), None),
-                         (k[:12], str(p), P2SHAddrEncoder.EncodeKey(pk, net_ver=b'\x05'), None),
-                         (k[:12], str(p), P2PKHAddrEncoder.EncodeKey(pk, net_ver=b'\x00'), None)]
+                rows += [(k[:12], str(p), P2WPKHAddrEncoder.EncodeKey(pk, hrp='bc'), None, k),
+                         (k[:12], str(p), P2SHAddrEncoder.EncodeKey(pk, net_ver=b'\x05'), None, k),
+                         (k[:12], str(p), P2PKHAddrEncoder.EncodeKey(pk, net_ver=b'\x00'), None, k)]
             else:
-                rows.append((k[:12], str(p), P2WPKHAddrEncoder.EncodeKey(pk, hrp='bc'), None))
+                rows.append((k[:12], str(p), P2WPKHAddrEncoder.EncodeKey(pk, hrp='bc'), None, k))
     for w in wifs:
         try:
             priv = WifDecoder.Decode(w)[0]
             pk = Secp256k1PrivateKey.FromBytes(priv).PublicKey()
-            rows += [(w[:12], 'wif', P2WPKHAddrEncoder.EncodeKey(pk, hrp='bc'), None),
-                     (w[:12], 'wif', P2PKHAddrEncoder.EncodeKey(pk, net_ver=b'\x00'), None)]
+            rows += [(w[:12], 'wif', P2WPKHAddrEncoder.EncodeKey(pk, hrp='bc'), None, w),
+                     (w[:12], 'wif', P2PKHAddrEncoder.EncodeKey(pk, net_ver=b'\x00'), None, w)]
         except Exception:
-            rows.append((w[:12], 'wif', '-', -2))
+            rows.append((w[:12], 'wif', '-', -2, w))
     seen_k, seen_a, hits = set(), set(), 0
-    for tag, p, a, bal in rows:
+    for tag, p, a, bal, full in rows:
         if (a, tag) in seen_k or (a != '-' and a in seen_a):
             continue
         seen_k.add((a, tag)); seen_a.add(a)
@@ -124,7 +125,10 @@ def scan(label, text, pause=0.3):
         if bal is not None and bal > 0:
             hits += 1
         if bal and bal > 0 or SHOW_ZERO:
-            print('%s\t%s\t%s\t%s\t%s' % (label, tag, p, a, bal), flush=True)
+            row = '%s\t%s\t%s\t%s\t%s' % (label, tag, p, a, bal)
+            if PRINT_KEY:
+                row += '\t' + full
+            print(row, flush=True)
     return hits
 
 
@@ -294,8 +298,59 @@ def do_sg(pattern, filters):
     print('# %d files, %d funded' % (len(files), hits), file=sys.stderr)
 
 
+def do_check(addr, since=None):
+    """Independent verdict for one address. Implements the kill criterion:
+    funded balance zero at a stated height, plus whether coins moved after `since`."""
+    for api in ('https://mempool.space/api', 'https://blockstream.info/api'):
+        try:
+            tip = int(txt_of(api + '/blocks/tip/height').strip())
+            info = json.loads(get(api + '/address/' + addr))
+            txs = json.loads(get(api + '/address/%s/txs' % addr))
+            break
+        except Exception:
+            continue
+    else:
+        sys.exit('both explorers failed for ' + addr)
+    ch, mp = info.get('chain_stats') or {}, info.get('mempool_stats') or {}
+    conf = ch.get('funded_txo_sum', 0) - ch.get('spent_txo_sum', 0)
+    unconf = mp.get('funded_txo_sum', 0) - mp.get('spent_txo_sum', 0)
+    print('address   %s' % addr)
+    print('tip       %d' % tip)
+    print('confirmed %d sats  (%d tx)' % (conf, ch.get('tx_count', 0)))
+    print('mempool   %d sats  (%d tx)' % (unconf, mp.get('tx_count', 0)))
+    out = []
+    for t in txs if isinstance(txs, list) else []:
+        net = sum(v.get('value', 0) for v in t.get('vout', []) if addr in (v.get('scriptpubkey_address') or ''))
+        net -= sum((t.get('vin') or [{}])[0].get('prevout', {}).get('value', 0)
+                   for v in t.get('vin', []) if (v.get('prevout') or {}).get('scriptpubkey_address') == addr)
+        st = t.get('status') or {}
+        out.append((st.get('block_time', 0), st.get('block_height'), t.get('txid'), net))
+    if out:
+        print('last tx   %s net %+d at height %s' % (out[0][2][:16], out[0][3], out[0][1]))
+    verdict = 'EMPTY' if conf <= 0 and unconf <= 0 else 'LIVE'
+    if since:
+        import datetime
+        ts = int(datetime.datetime.fromisoformat(since.replace('Z', '+00:00')).timestamp())
+        spend_after = [o for o in out if o[3] < 0 and o[0] > ts]
+        if spend_after and verdict == 'EMPTY':
+            verdict = 'DRAINED'
+        elif spend_after:
+            verdict = 'PARTIAL'
+    print('verdict   %s%s' % (verdict, '  (vs %s)' % since if since else ''))
+    return verdict
+
+
+def do_key(k):
+    print('# key %s%s' % (k[:16], '...' if len(k) > 16 else ''), file=sys.stderr)
+    scan('user', k, 0.3)
+
+
+def do_keyfile(path):
+    scan('file:%s' % os.path.basename(path), open(path, 'r', errors='replace').read(), 0.3)
+
+
 if __name__ == '__main__':
-    a = [x for x in sys.argv[1:] if x != '-a']
+    a = [x for x in sys.argv[1:] if x not in ('-a', '-k')]
     if not a:
         sys.exit(__doc__)
     mode = a[0]
@@ -307,5 +362,11 @@ if __name__ == '__main__':
         do_repos(int(a[1]) if len(a) > 1 else 100, int(a[2]) if len(a) > 2 else 400)
     elif mode == 'sg':
         do_sg(a[1], a[2:])
+    elif mode == 'key':
+        do_key(a[1])
+    elif mode == 'keyfile':
+        do_keyfile(a[1])
+    elif mode == 'check':
+        do_check(a[1], a[2] if len(a) > 2 else None)
     else:
         sys.exit(__doc__)
